@@ -1,0 +1,2 @@
+# Solo para la compilación eng de TWRP (ver BoardConfig.mk)
+permissive recovery;

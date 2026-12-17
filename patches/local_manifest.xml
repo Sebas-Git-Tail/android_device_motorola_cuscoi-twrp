@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <!-- Necesario para unsupportedappusage-annotation-processor-lib -->
+  <project path="external/guava" name="platform/external/guava" groups="pdk" clone-depth="1" />
+</manifest>

@@ -1,0 +1,171 @@
+diff --git a/Android.mk b/Android.mk
+index 1fd31c42..19985679 100755
+--- a/Android.mk
++++ b/Android.mk
+@@ -348,7 +348,8 @@ ifeq ($(TW_INCLUDE_CRYPTO), true)
+         liblog \
+         libsqlite.recovery \
+         libkeystoreinfo.recovery \
+-        libgatekeeper_aidl
++        libgatekeeper_aidl \
++        android.hardware.gatekeeper-V1-ndk
+ 
+     LOCAL_STATIC_LIBRARIES += libkeymint_support
+ 
+diff --git a/libtar/Android.mk b/libtar/Android.mk
+index 307b114f..66909dab 100755
+--- a/libtar/Android.mk
++++ b/libtar/Android.mk
+@@ -20,7 +20,7 @@ ifeq ($(TW_INCLUDE_CRYPTO_FBE), true)
+         libsysutils \
+         libboot_control_client \
+         android.hardware.confirmationui@1.0 \
+-        android.hardware.gatekeeper@1.0 \
++        android.hardware.gatekeeper@1.0 android.hardware.gatekeeper-V1-ndk \
+         android.hardware.keymaster@3.0 \
+         android.hardware.keymaster@4.0 \
+         android.hardware.keymaster@4.1 \
+diff --git a/partition.cpp b/partition.cpp
+index 22425385..39a58de4 100755
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -700,6 +700,8 @@ void TWPartition::Setup_Data_Partition(bool Display_Error) {
+ 		Set_FBE_Status();
+ 		Decrypted_Block_Device = crypto_blkdev;
+ 		LOGINFO("Data already decrypted, new block device: '%s'\n", crypto_blkdev);
++		if (android::base::GetBoolProperty("ro.twrp.data_solo_lectura", false))
++			Mount_Read_Only = true;
+ 		#ifndef TW_PREPARE_DATA_MEDIA_EARLY
+ 		if (datamedia)
+ 			Setup_Data_Media();
+@@ -792,17 +794,36 @@ bool TWPartition::Decrypt_FBE_DE() {
+ 	ExcludeAll(Mount_Point + "/per_boot"); // removed each boot by init
+ 	ExcludeAll(Mount_Point + "/gsi"); // cow devices
+ 
+-		// In TWRP 14.1, decryption is handled by the Decrypt class via user input.
+-	// We just set the state here to indicate FBE is present.
+-	PartitionManager.Set_Crypto_State();
+-	Is_Encrypted = true;
+-	Is_Decrypted = false;
+-	DataManager::SetValue(TW_IS_ENCRYPTED, 1);
+-	DataManager::SetValue(TW_CRYPTO_PWTYPE, 0);
+-	DataManager::SetValue("tw_crypto_pwtype_0", 0);
+-	DataManager::SetValue(TW_CRYPTO_PASSWORD, "");
+-	DataManager::SetValue("tw_crypto_display", "");
+-	return true;
++	// cuscoi: lo quitó 5389799f junto con FDE; sin esto no se cargan las claves DE ni se pide el PIN
++	if (android::keystore::Decrypt_DE()) {
++		PartitionManager.Set_Crypto_State();
++		Is_Encrypted = true;
++		Is_Decrypted = false;
++		DataManager::SetValue(TW_IS_ENCRYPTED, 1);
++		string filename;
++		int pwd_type = android::keystore::Get_Password_Type(0, filename);
++		if (pwd_type < 0) {
++			LOGERR("This TWRP does not have synthetic password decrypt support\n");
++			pwd_type = 0;  // default password
++		}
++		PartitionManager.Parse_Users();  // after load_all_de_keys() to parse_users
++		std::vector<users_struct>::iterator iter;
++		std::vector<users_struct>* userList = PartitionManager.Get_Users_List();
++		for (iter = userList->begin(); iter != userList->end(); iter++) {
++			if (atoi((*iter).userId.c_str()) != 0) {
++				ExcludeAll(Mount_Point + "/system_de/" + (*iter).userId + "/spblob");
++				ExcludeAll(Mount_Point + "/system/users/" + (*iter).userId + "/gatekeeper.password.key");
++				ExcludeAll(Mount_Point + "/system/users/" + (*iter).userId + "/gatekeeper.pattern.key");
++				ExcludeAll(Mount_Point + "/system/users/" + (*iter).userId + "/locksettings.db");
++				ExcludeAll(Mount_Point + "/system/users/" + (*iter).userId + "/locksettings.db-wal");
++			}
++		}
++		DataManager::SetValue(TW_CRYPTO_PWTYPE, pwd_type);
++		DataManager::SetValue("tw_crypto_pwtype_0", pwd_type);
++		DataManager::SetValue(TW_CRYPTO_PASSWORD, "");
++		DataManager::SetValue("tw_crypto_display", "");
++		return true;
++	}
+ #else
+ 		LOGERR("FBE found but FBE support not present in TWRP\n");
+ #endif
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index c935fe77..8ce2cc77 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -421,8 +421,9 @@ clear:
+ 		// Now Fetch the additional fstab
+ 		if (TWFunc::Find_Fstab(Fstab_Filename)) {
+ 			LOGINFO("Fstab: %s\n", Fstab_Filename.c_str());
+-			TWFunc::copy_file(Fstab_Filename, additional_fstab, 0600, false);
+-			Fstab_Filename = additional_fstab;
++			// If the copy fails, parse the original instead of an fstab that does not exist
++			if (TWFunc::copy_file(Fstab_Filename, additional_fstab, 0600, false) == 0)
++				Fstab_Filename = additional_fstab;
+ 			property_set("fstab.additional", "1");
+ 			goto parse;
+ 		} else {
+@@ -595,12 +596,14 @@ void TWPartitionManager::Decrypt_Data() {
+ 			Set_Crypto_Type("file");
+ #ifdef TW_INCLUDE_FBE_METADATA_DECRYPT
+ #ifdef USE_FSCRYPT
+-			if (android::vold::fscrypt_mount_metadata_encrypted(Decrypt_Data->Actual_Block_Device, Decrypt_Data->Mount_Point, false, false, Decrypt_Data->Current_File_System, TWFunc::Path_Exists(additional_fstab) ? additional_fstab : "")) {
++			if (android::vold::fscrypt_mount_metadata_encrypted(Decrypt_Data->Actual_Block_Device, Decrypt_Data->Mount_Point, false, false, Decrypt_Data->Current_File_System, "" /* zoned_device: no hay */, TWFunc::Path_Exists(additional_fstab) ? additional_fstab : "")) {
+ 				std::string crypto_blkdev = android::base::GetProperty("ro.crypto.fs_crypto_blkdev", "error");
+ 				Decrypt_Data->Decrypted_Block_Device = crypto_blkdev;
+ 				LOGINFO("Successfully decrypted metadata encrypted data partition with new block device: '%s'\n", crypto_blkdev.c_str());
+ #endif
+ 				Decrypt_Data->Is_Decrypted = true; // Needed to make the mount function work correctly
++				if (android::base::GetBoolProperty("ro.twrp.data_solo_lectura", false))
++					Decrypt_Data->Change_Mount_Read_Only(true);
+ 				int retry_count = 10;
+ 				while (!Decrypt_Data->Mount(false) && --retry_count)
+ 					usleep(500);
+@@ -2135,6 +2138,12 @@ int TWPartitionManager::Decrypt_Device(string Password, int user_id) {
+ 						continue;
+ 
+ 					int tmp_user_id = atoi((*iter).userId.c_str());
++					// SEGURO: un perfil con clave propia (carpeta segura) podría contar el PIN del usuario 0 como
++					// intento fallido. Se descifra solo si se lo elige a mano y se pone su clave.
++					if (android::base::GetBoolProperty("ro.twrp.solo_usuario_elegido", false)) {
++						LOGINFO("SEGURO: no se prueba la clave del usuario 0 con el usuario %d\n", tmp_user_id);
++						continue;
++					}
+ 					gui_msg(Msg("decrypting_user_fbe=Attempting to decrypt FBE for user {1}...")(tmp_user_id));
+ 					if (android::keystore::Decrypt_User(tmp_user_id, Password) ||
+ 					(Password != "!" && android::keystore::Decrypt_User(tmp_user_id, "!"))) { // "!" means default password
+@@ -3654,12 +3663,22 @@ void TWPartitionManager::Unlock_Block_Partitions() {
+ 	int fd, OFF = 0;
+ 
+ 	const std::string block_path = "/dev/block/";
++	// Si recovery se reinicia con /data ya descifrada, no hay que quitarle el bloqueo de solo lectura.
++	std::string locked_data;
++	if (android::base::GetBoolProperty("ro.twrp.data_solo_lectura", false)) {
++		std::string dm = android::base::GetProperty("ro.crypto.fs_crypto_blkdev", "");
++		char real[PATH_MAX];
++		if (!dm.empty() && realpath(dm.c_str(), real) != NULL)
++			locked_data = real;
++	}
+ 	DIR* d = opendir(block_path.c_str());
+ 	if (d != NULL) {
+ 		struct dirent* de;
+ 		while ((de = readdir(d)) != NULL) {
+ 			if (de->d_type == DT_BLK) {
+ 				std::string block_device = block_path + de->d_name;
++				if (block_device == locked_data)
++					continue;
+ 				if ((fd = open(block_device.c_str(), O_RDONLY | O_CLOEXEC)) < 0) {
+ 					LOGERR("unable to open block device %s: %s\n", block_device.c_str(), strerror(errno));
+ 					continue;
+diff --git a/soong/copy.go b/soong/copy.go
+index 6b3a7667..e5e0a7f9 100755
+--- a/soong/copy.go
++++ b/soong/copy.go
+@@ -17,6 +17,10 @@ func getRecoveryAbsDir(ctx android.BaseContext) string {
+ }
+ 
+ func getBuildAbsDir(ctx android.BaseContext) string {
++	// runtime.Caller devuelve la ruta compilada en soong_build: si el árbol se mudó, ya no existe.
++	if top := ctx.Config().Getenv("ANDROID_BUILD_TOP"); top != "" {
++		return top + "/"
++	}
+ 	var b string
+ 	_, b, _, _ = runtime.Caller(0)
+ 	absIndex := strings.Index(filepath.Dir(b), "bootable")

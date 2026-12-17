@@ -1,0 +1,24 @@
+diff --git a/build/tasks/kernel.mk b/build/tasks/kernel.mk
+index 9d0ea05..1d000dc 100644
+--- a/build/tasks/kernel.mk
++++ b/build/tasks/kernel.mk
+@@ -591,12 +591,18 @@ endif
+ ifeq ($(NEEDS_KERNEL_COPY),true)
+ ifneq ($(TW_LOAD_VENDOR_MODULES),)
+ ifdef TARGET_PREBUILT_KERNEL
++$(INSTALLED_KERNEL_TARGET): $(KERNEL_BIN) $(DEPMOD)
++	$(transform-prebuilt-to-target)
+ 	$(call twrp-depmod)
++else
++$(INSTALLED_KERNEL_TARGET): $(KERNEL_BIN)
++	$(transform-prebuilt-to-target)
+ endif
+-endif
++else
+ $(INSTALLED_KERNEL_TARGET): $(KERNEL_BIN)
+ 	$(transform-prebuilt-to-target)
+ endif
++endif
+ 
+ ifeq ($(RECOVERY_KERNEL_COPY),true)
+ $(INSTALLED_RECOVERY_KERNEL_TARGET): $(RECOVERY_BIN)

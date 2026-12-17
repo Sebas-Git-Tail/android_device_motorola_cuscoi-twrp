@@ -1,0 +1,355 @@
+diff --git a/Android.bp b/Android.bp
+index 200eb67..5f31246 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -176,6 +176,7 @@ cc_library_static {
+     shared_libs: [
+         "android.hardware.confirmationui@1.0",
+         "android.hardware.gatekeeper@1.0",
++        "android.hardware.gatekeeper-V1-ndk",
+         "android.hardware.health.storage@1.0",
+         "android.hardware.health.storage-V1-ndk",
+         "android.hardware.keymaster@4.1",
+diff --git a/Decrypt.cpp b/Decrypt.cpp
+index 0a5afb0..c1e7d5f 100755
+--- a/Decrypt.cpp
++++ b/Decrypt.cpp
+@@ -57,6 +57,7 @@
+ #include <aidl/android/system/keystore2/IKeystoreService.h>
+ #include <aidl/android/system/keystore2/ResponseCode.h>
+ #include <android/hardware/gatekeeper/1.0/IGatekeeper.h>
++#include <aidl/android/hardware/gatekeeper/IGatekeeper.h>
+ 
+ #include <binder/IServiceManager.h>
+ #include <binder/IPCThreadState.h>
+@@ -660,6 +661,49 @@ bool Free_Return(bool retval, void* weaver_key, password_data_struct* pwd) {
+ 	return retval;
+ }
+ 
++enum class GkAidl { NO_DISPONIBLE, OK, FALLO };
++
++// Gatekeeper AIDL (Android 14+). Valida la clave y le pasa a keystore2 el token de autenticación.
++// Nunca llama a enroll: STATUS_REENROLL se toma como éxito y el cambio lo hace Android.
++static GkAidl Verify_Gatekeeper_Aidl(const userid_t user_id, const password_data_struct& pwd,
++									 const unsigned char* gk_pwd_token, size_t token_len) {
++	using ::aidl::android::hardware::gatekeeper::GatekeeperVerifyResponse;
++	using ::aidl::android::hardware::gatekeeper::IGatekeeper;
++	const std::string name = std::string(IGatekeeper::descriptor) + "/default";
++	if (!AServiceManager_isDeclared(name.c_str())) return GkAidl::NO_DISPONIBLE;
++	auto gk = IGatekeeper::fromBinder(::ndk::SpAIBinder(AServiceManager_waitForService(name.c_str())));
++	if (!gk) return GkAidl::NO_DISPONIBLE;
++	const uint8_t* h = (const uint8_t*)pwd.password_handle;
++	GatekeeperVerifyResponse rsp;
++	auto st = gk->verify(fakeUid(user_id), 0 /* challenge */, std::vector<uint8_t>(h, h + pwd.handle_len),
++						 std::vector<uint8_t>(gk_pwd_token, gk_pwd_token + token_len), &rsp);
++	if (!st.isOk()) {
++		printf("GateKeeper AIDL error: %s\n", st.getDescription().c_str());
++		return GkAidl::FALLO;
++	}
++	if (rsp.statusCode == IGatekeeper::ERROR_RETRY_TIMEOUT) {
++		printf("GateKeeper AIDL: esperar %d ms antes de reintentar\n", rsp.timeoutMs);
++		return GkAidl::FALLO;
++	}
++	if (rsp.statusCode < IGatekeeper::STATUS_OK) {
++		printf("GateKeeper AIDL: clave rechazada (%d)\n", rsp.statusCode);
++		return GkAidl::FALLO;
++	}
++	printf("GateKeeper AIDL status ok\n");
++	auto auth = aidl::android::security::authorization::IKeystoreAuthorization::fromBinder(
++		::ndk::SpAIBinder(AServiceManager_getService("android.security.authorization")));
++	if (!auth) {
++		printf("error: could not connect to keystore service\n");
++		return GkAidl::FALLO;
++	}
++	auto rc = auth->addAuthToken(rsp.hardwareAuthToken);
++	if (!rc.isOk()) {
++		printf("addAuthToken: %s\n", rc.getDescription().c_str());
++		return GkAidl::FALLO;
++	}
++	return GkAidl::OK;
++}
++
+ bool Decrypt_CE_storage(const userid_t user_id, const std::string& secret) {
+ 	printf("Attempting to unlock user storage\n");
+ 	int flags = android::os::IVold::STORAGE_FLAG_CE;
+@@ -791,6 +835,16 @@ bool Decrypt_User_Synth_Pass(const userid_t user_id, const std::string& Password
+ 			int ret = -1;
+ 			bool request_reenroll = false;
+ 			android::sp<android::hardware::gatekeeper::V1_0::IGatekeeper> gk_device;
++			GkAidl aidl_rc = GkAidl::NO_DISPONIBLE;
++			if (pwd.handle_len > 0) {
++				void* t = PersonalizedHashBinary(PERSONALIZATION_USER_GK_AUTH, (char*)&password_token[0], PASSWORD_TOKEN_SIZE);
++				if (t) {
++					aidl_rc = Verify_Gatekeeper_Aidl(user_id, pwd, (const unsigned char*)t, SHA512_DIGEST_LENGTH);
++					free(t);
++				}
++			}
++			if (aidl_rc == GkAidl::FALLO) return Free_Return(retval, weaver_key, &pwd);
++			if (aidl_rc == GkAidl::NO_DISPONIBLE) {
+ 			gk_device = ::android::hardware::gatekeeper::V1_0::IGatekeeper::getService();
+ 			if (gk_device == nullptr) {
+ 				printf("failed to get gatekeeper service\n");
+@@ -856,6 +910,7 @@ bool Decrypt_User_Synth_Pass(const userid_t user_id, const std::string& Password
+ 				printf("gatekeeper verification failed\n");
+ 				return Free_Return(retval, weaver_key, &pwd);
+ 			}
++			}  // Gatekeeper HIDL
+ 		}
+ 	}
+ 	// Now we will handle https://android.googlesource.com/platform/frameworks/base/+/android-8.0.0_r23/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java#816
+diff --git a/FsCrypt.cpp b/FsCrypt.cpp
+index 71bdbe3..a2f1c27 100644
+--- a/FsCrypt.cpp
++++ b/FsCrypt.cpp
+@@ -191,6 +191,11 @@ static bool get_ce_key_new_path(const std::string& directory_path,
+ // Discard all keys but the named one; rename it to canonical name.
+ static bool fixate_user_ce_key(const std::string& directory_path, const std::string& to_fix,
+                                const std::vector<std::string>& paths) {
++    // SEGURO: en recovery no se borran ni se renombran claves; Android hace la limpieza al arrancar
++    if (true) {
++        LOG(INFO) << "SEGURO: sin fijar la clave CE " << to_fix << " (" << paths.size() << " en disco)";
++        return true;
++    }
+     bool need_sync = false;
+     for (auto const other_path : paths) {
+         if (other_path != to_fix) {
+@@ -333,6 +338,11 @@ bool is_metadata_wrapped_key_supported() {
+ // will inherit the encryption policy of its parent directory, or will be
+ // unencrypted if the parent directory is unencrypted.
+ static bool prepare_dir(const std::string& dir, mode_t mode, uid_t uid, gid_t gid) {
++    // SEGURO: Android ya creó estos directorios; recovery no cambia permisos, dueños ni etiquetas
++    if (true) {
++        if (!android::vold::pathExists(dir)) LOG(WARNING) << "SEGURO: no existe " << dir << "; no se crea";
++        return true;
++    }
+     LOG(DEBUG) << "Preparing: " << dir;
+     if (android::vold::PrepareDir(dir, mode, uid, gid, 0) != 0) {
+         PLOG(ERROR) << "Failed to prepare " << dir;
+@@ -344,6 +354,7 @@ static bool prepare_dir(const std::string& dir, mode_t mode, uid_t uid, gid_t gi
+ // Prepare a directory and assign it the given encryption policy.
+ static bool prepare_dir_with_policy(const std::string& dir, mode_t mode, uid_t uid, gid_t gid,
+                                     const EncryptionPolicy& policy) {
++    if (true) return prepare_dir(dir, mode, uid, gid);  // SEGURO: no aplica políticas ni crea
+     if (android::vold::pathExists(dir)) {
+         if (!prepare_dir(dir, mode, uid, gid)) return false;
+         if (IsFbeEnabled() && !EnsurePolicy(policy, dir)) return false;
+@@ -404,6 +415,10 @@ static bool ce_key_exists(userid_t user_id) {
+ }
+ 
+ static bool create_de_key(userid_t user_id, bool ephemeral) {
++    if (true) {
++        LOG(ERROR) << "SEGURO: falta la clave DE del usuario " << user_id << "; no se crea otra";
++        return false;
++    }
+     KeyBuffer de_key;
+     if (!generateStorageKey(makeGen(s_data_options), &de_key)) return false;
+     if (!ephemeral && !android::vold::storeKeyAtomically(get_de_key_path(user_id), user_key_temp,
+@@ -417,6 +432,10 @@ static bool create_de_key(userid_t user_id, bool ephemeral) {
+ }
+ 
+ static bool create_ce_key(userid_t user_id, bool ephemeral) {
++    if (true) {
++        LOG(ERROR) << "SEGURO: falta la clave CE del usuario " << user_id << "; no se crea otra";
++        return false;
++    }
+     KeyBuffer ce_key;
+     if (!generateStorageKey(makeGen(s_data_options), &ce_key)) return false;
+     if (!ephemeral) {
+@@ -515,6 +534,11 @@ install:
+         return false;
+     }
+ 
++    // SEGURO: mode, ref y per_boot_ref los escribe Android en cada arranque; acá solo hace falta la
++    // referencia en memoria.
++    de_key_raw_ref = s_device_policy.key_raw_ref;
++    if (true) return true;
++
+     std::string options_string;
+     if (!OptionsToString(s_device_policy.options, &options_string)) {
+         LOG(ERROR) << "Unable to serialize options";
+@@ -552,8 +576,8 @@ static bool prepare_special_dirs() {
+ 
+     // /data/user/0 used to be a symlink to /data/data, so we must first delete
+     // the old symlink if present.
+-    if (android::vold::IsSymlink(data_user_0_dir) && android::vold::Unlink(data_user_0_dir) != 0)
+-        return false;
++    // SEGURO: no se borra el enlace viejo
++    if (android::vold::IsSymlink(data_user_0_dir)) return true;
+     // On first boot, we'll be creating /data/data for the first time, and user
+     // 0's CE key will be installed already since it was just created.  Take the
+     // opportunity to also set the encryption policy of /data/data right away.
+@@ -895,6 +919,7 @@ bool fscrypt_lock_ce_storage(userid_t user_id) {
+ 
+ static bool prepare_subdirs(const std::string& action, const std::string& volume_uuid,
+                             userid_t user_id, int flags) {
++    if (true) return action == "prepare";  // SEGURO: vold_prepare_subdirs crea, reetiqueta y borra
+     if (0 != android::vold::ForkExecvp(
+                  std::vector<std::string>{prepare_subdirs_path, action, volume_uuid,
+                                           std::to_string(user_id), std::to_string(flags)})) {
+@@ -1006,6 +1031,9 @@ bool fscrypt_prepare_user_storage(const std::string& volume_uuid, userid_t user_
+         }
+         if (!prepare_dir_with_policy(media_ce_path, 02770, AID_MEDIA_RW, AID_MEDIA_RW, ce_policy))
+             return false;
++        // SEGURO: lo que sigue (ACL, dueños, restorecon) escribe en /data y Android ya lo hizo. La clave
++        // CE ya está instalada, así que no hace falta nada más para leer.
++        if (true) return true;
+         // On devices without sdcardfs (kernel 5.4+), the path permissions aren't fixed
+         // up automatically; therefore, use a default ACL, to ensure apps with MEDIA_RW
+         // can keep reading external storage; in particular, this allows app cloning
+diff --git a/KeyStorage.cpp b/KeyStorage.cpp
+index a186c04..4541631 100644
+--- a/KeyStorage.cpp
++++ b/KeyStorage.cpp
+@@ -360,7 +360,7 @@ static KeystoreOperation BeginKeystoreOp(Keystore& keystore, const std::string&
+     if (!opHandle) return opHandle;
+ 
+     // If key blob wasn't upgraded, nothing left to do.
+-    // if (!opHandle.getUpgradedBlob()) return opHandle;
++    if (!opHandle.getUpgradedBlob()) return opHandle;
+ 
+ //     if (already_upgraded) {
+ //         LOG(ERROR) << "Unexpected case; already-upgraded key " << upgraded_blob_file
+@@ -592,6 +592,11 @@ static bool storeKey(const std::string& dir, const KeyAuthentication& auth, cons
+ 
+ bool storeKeyAtomically(const std::string& key_path, const std::string& tmp_path,
+                         const KeyAuthentication& auth, const KeyBuffer& key) {
++    // SEGURO: en recovery no se guardan claves nuevas (ver Keystore::deleteKey)
++    if (true) {
++        LOG(ERROR) << "SEGURO: storeKeyAtomically bloqueado en recovery: " << key_path;
++        return false;
++    }
+     if (pathExists(key_path)) {
+         LOG(ERROR) << "Already exists, cannot create key at: " << key_path;
+         return false;
+@@ -666,6 +671,11 @@ static bool recursiveDeleteKey(const std::string& dir) {
+ }
+ 
+ bool destroyKey(const std::string& dir) {
++    // SEGURO: en recovery no se destruyen claves (ver Keystore::deleteKey)
++    if (true) {
++        LOG(ERROR) << "SEGURO: destroyKey bloqueado en recovery: " << dir;
++        return false;
++    }
+     bool success = true;
+ 
+     CancelPendingKeyCommit(dir);
+diff --git a/KeyUtil.cpp b/KeyUtil.cpp
+index 5a3ed0b..9cacd52 100644
+--- a/KeyUtil.cpp
++++ b/KeyUtil.cpp
+@@ -303,6 +303,11 @@ bool retrieveOrGenerateKey(const std::string& key_path, const std::string& tmp_p
+             LOG(ERROR) << "No key found in " << key_path;
+             return false;
+         }
++        // SEGURO: si falta una clave, algo se montó mal; generar otra taparía el problema
++        if (true) {
++            LOG(ERROR) << "SEGURO: no existe " << key_path << " y en recovery no se crean claves";
++            return false;
++        }
+         LOG(INFO) << "Creating new key in " << key_path;
+         if (!generateStorageKey(gen, key)) return false;
+         if (!storeKeyAtomically(key_path, tmp_path, key_authentication, *key)) return false;
+diff --git a/Keystore.cpp b/Keystore.cpp
+index 62bbe67..de52b6e 100644
+--- a/Keystore.cpp
++++ b/Keystore.cpp
+@@ -181,6 +181,14 @@ out:
+     return ret;
+ }
+ 
++// En recovery no se borra ni se crea ninguna clave: Android sigue usando las que están en /metadata y
++// /data, y una clave con ROLLBACK_RESISTANCE borrada del chip no se recupera.
++bool Keystore::deleteKey(const std::string& /*key*/) {
++    LOG(ERROR) << "SEGURO: deleteKey bloqueado en recovery";
++    return false;
++}
++
++#if 0
+ bool Keystore::deleteKey(const std::string& key) {
+     ks2::KeyDescriptor keyDesc = {
+             .domain = ks2::Domain::BLOB,
+@@ -193,6 +201,7 @@ bool Keystore::deleteKey(const std::string& key) {
+     auto rc = securityLevel->deleteKey(keyDesc);
+     return !logKeystore2ExceptionIfPresent(rc, "deleteKey");
+ }
++#endif
+ 
+ KeystoreOperation Keystore::begin(const std::string& key, const km::AuthorizationSet& inParams,
+                                   km::AuthorizationSet* outParams) {
+@@ -236,6 +245,11 @@ void Keystore::earlyBootEnded() {
+     logKeystore2ExceptionIfPresent(rc, "earlyBootEnded");
+ }
+ 
++void Keystore::deleteAllKeys() {
++    LOG(ERROR) << "SEGURO: deleteAllKeys bloqueado en recovery";
++}
++
++#if 0
+ void Keystore::deleteAllKeys() {
+     ::ndk::SpAIBinder binder(AServiceManager_getService(maintenance_service_name));
+     auto maint_service = ks2_maint::IKeystoreMaintenance::fromBinder(binder);
+@@ -248,6 +262,7 @@ void Keystore::deleteAllKeys() {
+     auto rc = maint_service->deleteAllKeys();
+     logKeystore2ExceptionIfPresent(rc, "deleteAllKeys");
+ }
++#endif
+ 
+ }  // namespace vold
+ }  // namespace android
+diff --git a/MetadataCrypt.cpp b/MetadataCrypt.cpp
+index a6c5057..487b024 100644
+--- a/MetadataCrypt.cpp
++++ b/MetadataCrypt.cpp
+@@ -20,6 +20,9 @@
+ #include <string>
+ 
+ #include <fcntl.h>
++#include <linux/fs.h>
++#include <sys/ioctl.h>
++#include <sys/mount.h>
+ #include <sys/param.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+@@ -125,19 +128,10 @@ static bool read_key(const std::string& metadata_key_dir, const KeyGeneration& g
+     std::string sKey;
+     auto dir = metadata_key_dir + "/key";
+     LOG(INFO) << "metadata_key_dir/key: " << dir;
+-    if (!MkdirsSync(dir, 0700)) return false;
+-    auto in_dsu = android::base::GetBoolProperty("ro.gsid.image_running", false);
+-    // !pathExists(dir) does not imply there's a factory reset when in DSU mode.
+-    if (!pathExists(dir) && !in_dsu && first_key) {
+-        auto delete_all = android::base::GetBoolProperty(
+-                "ro.crypto.metadata_init_delete_all_keys.enabled", false);
+-        if (delete_all) {
+-            LOG(INFO) << "Metadata key does not exist, calling deleteAllKeys";
+-            Keystore::deleteAllKeys();
+-        } else {
+-            LOG(INFO) << "Metadata key does not exist but "
+-                          "ro.crypto.metadata_init_delete_all_keys.enabled is false";
+-        }
++    // SEGURO: si la clave no está, /metadata no se montó bien. No crear nada ni llamar a deleteAllKeys.
++    if (!pathExists(dir)) {
++        LOG(ERROR) << "SEGURO: no existe " << dir << "; no se toca ninguna clave";
++        return false;
+     }
+     auto temp = metadata_key_dir + "/tmp";
+     return retrieveOrGenerateKey(dir, temp, kEmptyAuthentication, gen, key);
+@@ -377,6 +371,18 @@ bool fscrypt_mount_metadata_encrypted(const std::string& blk_device, const std::
+         }
+     }
+ 
++    if (android::base::GetBoolProperty("ro.twrp.data_solo_lectura", false)) {
++        // f2fs puede escribir aun montado con ro (recuperación de fsync): se bloquea el dispositivo dm.
++        int ro = 1;
++        android::base::unique_fd dm_fd(open(crypto_blkdev.c_str(), O_RDONLY | O_CLOEXEC));
++        if (dm_fd.get() < 0 || ioctl(dm_fd.get(), BLKROSET, &ro) != 0) {
++            PLOG(ERROR) << "SEGURO: no se pudo poner en solo lectura " << crypto_blkdev;
++            return false;
++        }
++        data_rec->flags |= MS_RDONLY;
++        data_rec->fs_mgr_flags.check = false;
++        LOG(INFO) << "SEGURO: " << mount_point << " se monta en solo lectura";
++    }
+     LOG(INFO) << "Mounting metadata-encrypted filesystem:" << mount_point;
+     mount_via_fs_mgr(mount_point.c_str(), crypto_blkdev.c_str(), needs_encrypt);
+     android::base::SetProperty("ro.crypto.fs_crypto_blkdev", crypto_blkdev);

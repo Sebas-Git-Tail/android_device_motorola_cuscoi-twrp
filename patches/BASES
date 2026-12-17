@@ -1,0 +1,5 @@
+bootable/recovery 426b747737e7ce9e9e17da5b4d2ba883f296aec7
+system/vold 8e2fb2556d9d4d0b2ad5fea2e301d7c445a1ddb5
+system/security 9ec5fc2c0a4a82e46313d32d0616596a94655ab0
+device/qcom/twrp-common 98506f7919102378c8d52ee7d6a94a867f1b4c55
+vendor/twrp 1b4b1ff73617ff690ea525e1e1955ae9be603cbf

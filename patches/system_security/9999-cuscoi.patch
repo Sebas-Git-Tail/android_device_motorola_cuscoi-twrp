@@ -1,0 +1,83 @@
+diff --git a/keystore2/src/globals.rs b/keystore2/src/globals.rs
+index eb755a6..2592c84 100644
+--- a/keystore2/src/globals.rs
++++ b/keystore2/src/globals.rs
+@@ -164,11 +164,11 @@ lazy_static! {
+ 
+     static ref GC: Arc<Gc> = Arc::new(Gc::new_init_with(ASYNC_TASK.clone(), || {
+         (
+-            Box::new(|uuid, blob| {
+-                let km_dev = get_keymint_dev_by_uuid(uuid).map(|(dev, _)| dev)?;
+-                let _wp = wd::watch_millis("In invalidate key closure: calling deleteKey", 500);
+-                map_km_error(km_dev.deleteKey(blob))
+-                    .context(ks_err!("Trying to invalidate key blob."))
++            // SEGURO (recovery): esta base es una copia de la de Android. Nada de lo que se descarte
++            // acá puede invalidarse en el chip, porque Android podría seguir usándolo.
++            Box::new(|_uuid, _blob| {
++                log::warn!("SEGURO: deleteKey del recolector bloqueado en recovery");
++                Ok(())
+             }),
+             KeystoreDB::new(&DB_PATH.read().expect("Could not get the database directory."), None)
+                 .expect("Failed to open database."),
+diff --git a/keystore2/src/maintenance.rs b/keystore2/src/maintenance.rs
+index 3e34cff..6ec6d57 100644
+--- a/keystore2/src/maintenance.rs
++++ b/keystore2/src/maintenance.rs
+@@ -285,7 +285,8 @@ impl Maintenance {
+             .context(ks_err!("Checking permission"))?;
+         log::info!("In delete_all_keys.");
+ 
+-        Maintenance::call_on_all_security_levels("deleteAllKeys", |dev| dev.deleteAllKeys())
++        log::error!("SEGURO: deleteAllKeys bloqueado en recovery");
++        Err(Error::Rc(ResponseCode::PERMISSION_DENIED)).context(ks_err!("blocked in recovery"))
+     }
+ 
+     fn get_app_uids_affected_by_sid(
+diff --git a/keystore2/src/security_level.rs b/keystore2/src/security_level.rs
+index a033153..0a3ca60 100644
+--- a/keystore2/src/security_level.rs
++++ b/keystore2/src/security_level.rs
+@@ -948,7 +948,9 @@ impl KeystoreSecurityLevel {
+                         "In convert_storage_key_to_ephemeral: calling upgradeKey",
+                         500,
+                     );
+-                    map_km_error(km_dev.upgradeKey(key_blob, &[]))
++                    // SEGURO (recovery): no se actualizan claves; ver utils.rs
++                    log::error!("SEGURO: upgradeKey bloqueado (clave de almacenamiento)");
++                    Err::<Vec<u8>, _>(error::Error::Km(ErrorCode::KEY_REQUIRES_UPGRADE))
+                 }
+                 .context(ks_err!("Failed to upgrade key blob."))?;
+                 let ephemeral_key = {
+@@ -985,12 +987,9 @@ impl KeystoreSecurityLevel {
+         check_key_permission(KeyPerm::Delete, key, &None)
+             .context(ks_err!("delete_key: Checking delete permissions"))?;
+ 
+-        let km_dev = &self.keymint;
+-        {
+-            let _wp =
+-                self.watch_millis("In KeystoreSecuritylevel::delete_key: calling deleteKey", 500);
+-            map_km_error(km_dev.deleteKey(key_blob)).context(ks_err!("keymint device deleteKey"))
+-        }
++        log::error!("SEGURO: deleteKey bloqueado en recovery ({} bytes)", key_blob.len());
++        Err(error::Error::Rc(ResponseCode::PERMISSION_DENIED))
++            .context(ks_err!("delete_key: blocked in recovery"))
+     }
+ }
+ 
+diff --git a/keystore2/src/utils.rs b/keystore2/src/utils.rs
+index a3fd882..265e7a6 100644
+--- a/keystore2/src/utils.rs
++++ b/keystore2/src/utils.rs
+@@ -310,7 +310,11 @@ where
+             "In utils::upgrade_keyblob_and_perform_op: calling upgradeKey.",
+             500,
+         );
+-        map_km_error(km_dev.upgradeKey(key_blob, upgrade_params))
++        // SEGURO (recovery): si el chip pide actualizar, TWRP está declarando una versión o un parche
++        // distinto al de Android. Se falla en vez de crear claves que Android no conoce.
++        let _ = (km_dev, key_blob, upgrade_params);
++        log::error!("SEGURO: upgradeKey bloqueado: la version declarada no coincide con la de Android");
++        Err::<Vec<u8>, _>(Error::Km(ErrorCode::KEY_REQUIRES_UPGRADE))
+     }
+     .context(ks_err!("Upgrade failed."))?;
+ 

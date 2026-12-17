@@ -1,0 +1,10 @@
+# Gatekeeper AIDL (vendor de Android 15/16); arranca junto con keymint
+on property:vendor.sys.listeners.registered=true
+    start gatekeeper-qti-aidl
+
+service gatekeeper-qti-aidl /system/bin/android.hardware.gatekeeper-service-qti
+    user root
+    group root
+    setenv LD_LIBRARY_PATH /vendor/lib64:/vendor/lib64/hw:/system/lib64
+    disabled
+    seclabel u:r:recovery:s0

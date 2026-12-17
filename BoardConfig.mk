@@ -17,7 +17,6 @@ ALLOW_MISSING_DEPENDENCIES := true
 
 # A/B
 AB_OTA_UPDATER := true
-BOARD_BUILD_SYSTEM_ROOT_IMAGE := false
 AB_OTA_PARTITIONS += \
     boot \
     dtbo \
@@ -59,12 +58,14 @@ TARGET_SCREEN_DENSITY := 400
 # Kernel
 BOARD_BOOT_HEADER_VERSION := 4
 BOARD_KERNEL_BASE := 0x00000000
-BOARD_KERNEL_CMDLINE += printk.devkmsg=on firmware_class.path=/vendor/firmware_mnt/image
+# La cmdline real viene de vendor_boot; el recovery stock no añade nada
+BOARD_KERNEL_CMDLINE :=
 BOARD_BOOTCONFIG += \
     androidboot.hardware=qcom \
     androidboot.memcg=1 \
     androidboot.usbcontroller=a600000.dwc3 \
-    androidboot.selinux=permissive \
+    androidboot.load_modules_parallel=true \
+    androidboot.vendor.qspa=true
 
 BOARD_KERNEL_IMAGE_NAME := Image
 BOARD_KERNEL_PAGESIZE := 4096
@@ -91,9 +92,9 @@ BOARD_USES_GENERIC_KERNEL_IMAGE := true
 # Partitions
 BOARD_FLASH_BLOCK_SIZE := 262144 # (BOARD_KERNEL_PAGESIZE * 64)
 BOARD_SUPER_PARTITION_GROUPS := qti_dynamic_partitions
-BOARD_QTI_DYNAMIC_PARTITIONS_PARTITION_LIST := system system_ext product vendor vendor_dlkm
-BOARD_QTI_DYNAMIC_PARTITIONS_SIZE := 8313110528
-BOARD_SUPER_PARTITION_SIZE := 8317304832
+BOARD_QTI_DYNAMIC_PARTITIONS_PARTITION_LIST := system system_ext product vendor vendor_dlkm system_dlkm
+BOARD_QTI_DYNAMIC_PARTITIONS_SIZE := 8317304832
+BOARD_SUPER_PARTITION_SIZE := 8321499136
 BOARD_BOOTIMAGE_PARTITION_SIZE := 100663296
 BOARD_KERNEL-GKI_BOOTIMAGE_PARTITION_SIZE := $(BOARD_BOOTIMAGE_PARTITION_SIZE)
 BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE := 100663296
@@ -131,6 +132,11 @@ TARGET_RECOVERY_DEVICE_DIRS += $(DEVICE_PATH)
 TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery/root/system/etc/recovery.fstab
 RECOVERY_SDCARD_ON_DATA := false
 
+# SELinux: este recovery no lleva kernel ni bootconfig propios, así que no se puede pedir
+# androidboot.selinux=permissive. Con el dominio recovery permisivo, set_permissive.sh (early-init)
+# logra hacer setenforce 0.
+BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy
+
 # Verified Boot
 BOARD_AVB_ENABLE := true
 BOARD_AVB_MAKE_VBMETA_IMAGE_ARGS += --flags 3
@@ -144,28 +150,24 @@ BOARD_AVB_VBMETA_SYSTEM_ALGORITHM := SHA256_RSA4096
 BOARD_AVB_VBMETA_SYSTEM_ROLLBACK_INDEX := $(PLATFORM_SECURITY_PATCH_TIMESTAMP)
 BOARD_AVB_VBMETA_SYSTEM_ROLLBACK_INDEX_LOCATION := 2
 
-# Hack: prevent anti rollback
-PLATFORM_SECURITY_PATCH := 2099-12-31
-VENDOR_SECURITY_PATCH := $(PLATFORM_SECURITY_PATCH)
-BOOT_SECURITY_PATCH := $(PLATFORM_SECURITY_PATCH)
-PLATFORM_VERSION := 99.87.36
-PLATFORM_VERSION_LAST_STABLE := $(PLATFORM_VERSION)
+# Sin truco de versión: release/repack_recovery deja la cabecera y AVB sin versión, como la stock
 
-# Crypto
+# Crypto (CUSCOI_NOCRYPTO=true genera una variante sin descifrado, que no toca keymint)
+ifneq ($(CUSCOI_NOCRYPTO),true)
 TW_INCLUDE_CRYPTO := true
 TW_INCLUDE_CRYPTO_FBE := true
 TW_INCLUDE_FBE_METADATA_DECRYPT := true
 BOARD_USES_QCOM_FBE_DECRYPTION := true
 TW_USE_FSCRYPT_POLICY := 2
+else
+TW_INCLUDE_CRYPTO := false
+endif
 
 # TWRP Configuration
 TW_THEME := portrait_hdpi
-TW_EXTRA_LANGUAGES := true
 TW_INPUT_BLACKLIST := "hbtp_vm"
-TW_INCLUDE_REPACKTOOLS := true
 TW_INCLUDE_RESETPROP := true
 TW_INCLUDE_LIBRESETPROP := true
-TW_INCLUDE_NTFS_3G := true
 TW_BACKUP_EXCLUSIONS := /data/fonts
 TW_NO_SCREEN_BLANK := true
 TW_BRIGHTNESS_PATH := "/sys/class/backlight/panel0-backlight/brightness"
@@ -173,10 +175,30 @@ TW_MAX_BRIGHTNESS := 4095
 TW_DEFAULT_BRIGHTNESS := 1780
 TW_FRAMERATE := 60
 TW_HAS_EDL_MODE := true
-TW_CUSTOM_CPU_TEMP_PATH := /sys/class/thermal/thermal_zone39/temp
+TW_CUSTOM_CPU_TEMP_PATH := /sys/class/thermal/thermal_zone1/temp
 TW_EXCLUDE_DEFAULT_USB_INIT := true
 TARGET_USE_CUSTOM_LUN_FILE_PATH := /config/usb_gadget/g1/functions/mass_storage.0/lun.%d/file
 TW_SUPPORT_INPUT_AIDL_HAPTICS := true
 TW_SUPPORT_INPUT_AIDL_HAPTICS_FIX_OFF := true
 TW_Y_OFFSET := 120
 TW_H_OFFSET := -120
+
+# Módulos de kernel: se cargan desde el vendor_dlkm del propio equipo
+# (coinciden siempre con el kernel instalado en boot)
+TW_LOAD_VENDOR_MODULES := "touchscreen_mmi.ko focaltech_v3_4.ko goodix_brl_mmi.ko mmi_charger.ko qti_glink_charger.ko qpnp_adaptive_charge.ko bm_adsp_ulog.ko adsp_loader_dlkm.ko"
+TW_LOAD_VENDOR_MODULES_EXCLUDE_GKI := true
+
+# Propiedades del sistema instalado (huella para OTAs/zips)
+TW_OVERRIDE_SYSTEM_PROPS := "ro.build.fingerprint=ro.system.build.fingerprint;ro.build.version.incremental"
+TW_INCLUDE_FASTBOOTD := true
+TW_EXCLUDE_APEX := true
+
+# MTP desactivado por ahora: al activarlo TWRP cambia sys.usb.config y se caería el ADB
+TW_EXCLUDE_MTP := true
+
+# Depuración
+TARGET_USES_LOGD := true
+TWRP_INCLUDE_LOGCAT := true
+
+# Prescindible en el ramdisk
+TW_EXCLUDE_BASH := true

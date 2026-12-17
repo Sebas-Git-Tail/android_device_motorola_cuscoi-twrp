@@ -1,0 +1,49 @@
+diff --git a/crypto/system/bin/prepdecrypt.sh b/crypto/system/bin/prepdecrypt.sh
+index 93bfa57..6b27cbf 100644
+--- a/crypto/system/bin/prepdecrypt.sh
++++ b/crypto/system/bin/prepdecrypt.sh
+@@ -5,6 +5,44 @@
+ SCRIPTNAME="prepdecrypt"
+ LOGFILE=/tmp/recovery.log
+ 
++# cuscoi: KeyMint toma la versión y el parche de estas propiedades. Se leen del sistema instalado; si no se
++# puede, no se avisa crypto.ready y no arranca nada que use las claves (nunca usar 99.87.36/2099-12-31).
++if [ "$(getprop ro.twrp.version_del_sistema)" = true ]; then
++	vlog() { echo "I:prepdecrypt(cuscoi): $*" >> "$LOGFILE"; }
++	slot=$(getprop ro.boot.slot_suffix)
++	n=0
++	while [ ! -e "/dev/block/mapper/system$slot" ] || [ ! -e "/dev/block/mapper/vendor$slot" ]; do
++		n=$((n + 1)); [ $n -gt 40 ] && break; sleep 0.25
++	done
++	leer() { # partición, archivo, propiedades...: un valor por línea, en un solo montaje
++		mkdir -p /tmp/ver
++		if mount -t erofs -o ro "/dev/block/mapper/$1$slot" /tmp/ver 2>/dev/null || mount -t ext4 -o ro "/dev/block/mapper/$1$slot" /tmp/ver 2>/dev/null; then
++			arch=/tmp/ver/$2; shift 2
++			for p in "$@"; do echo "$p=$(grep -m 1 "^$p=" "$arch" | cut -d= -f2)"; done
++			umount /tmp/ver
++		fi
++	}
++	sis=$(leer system system/build.prop ro.build.version.release ro.build.version.security_patch)
++	ver=$(echo "$sis" | grep '^ro.build.version.release=' | cut -d= -f2)
++	par=$(echo "$sis" | grep '^ro.build.version.security_patch=' | cut -d= -f2)
++	ven=$(leer vendor build.prop ro.vendor.build.security_patch | cut -d= -f2)
++	if [ -z "$ver" ] || [ -z "$par" ] || [ -z "$ven" ]; then
++		vlog "no se pudo leer la versión (release='$ver' parche='$par' vendor='$ven'); no se inicia el descifrado"
++		exit 2
++	fi
++	resetprop ro.build.version.release "$ver"
++	resetprop ro.build.version.security_patch "$par"
++	resetprop ro.vendor.build.security_patch "$ven"
++	if [ "$(getprop ro.build.version.release)" != "$ver" ] || [ "$(getprop ro.build.version.security_patch)" != "$par" ] ||
++		[ "$(getprop ro.vendor.build.security_patch)" != "$ven" ]; then
++		vlog "resetprop no tuvo efecto; no se inicia el descifrado"
++		exit 2
++	fi
++	vlog "Android $ver, parche $par, vendor $ven"
++	setprop crypto.ready 1
++	exit 0
++fi
++
+ #
+ # Override default settings
+ #
